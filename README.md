@@ -11,8 +11,8 @@ processes. quartz-core starts and stops session services through garnet's
 private interface. [corundum](https://github.com/quartz-os-org/quartz-security)
 owns permission decisions.
 
-The first service adapter will let the reference VM switch supervisors
-while an unchanged native client continues to see the same documented
-behavior. Implementation is pending.
+The first implementation will use garnet directly. An archived native
+client will run across successive garnet-based releases to verify the
+documented service behavior. Implementation is pending.
 
 [quartz project index](https://github.com/quartz-os-org/quartz)
