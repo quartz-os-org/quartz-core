@@ -13,6 +13,8 @@ owns permission decisions.
 
 The first implementation will use garnet directly. An archived native
 client will run across successive garnet-based releases to verify the
-documented service behavior. Implementation is pending.
+documented service behavior. The first VM prototype bridges libquartz to
+garnet for one test service and checks peer UID. Session and seat providers
+and corundum-based authorization are planned.
 
 [quartz project index](https://github.com/quartz-os-org/quartz)
