@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "control.h"
 #include "local.h"
+#include "policy.h"
 #include "quartz.h"
 
 #include <errno.h>
@@ -41,6 +42,34 @@ static quartz_result dispatch(int supervisor, unsigned char operation, const cha
     }
 }
 
+static quartz_result policy_request(const struct ucred *peer,
+                                    const struct quartz_local_request *request)
+{
+    if (geteuid() != 0)
+        return QUARTZ_UNAVAILABLE;
+    if (request->operation == QUARTZ_LOCAL_POLICY_CHECK)
+        return corundum_policy_check(peer->uid, peer->pid, request->id, false);
+    if (request->operation == QUARTZ_LOCAL_POLICY_APPROVE) {
+        char *end;
+        errno = 0;
+        long target = strtol(request->id, &end, 10);
+        if (errno || end == request->id || *end != ':' || target <= 1 || target > INT_MAX)
+            return QUARTZ_INVALID;
+        return corundum_policy_approve(peer->uid, (pid_t)target, end + 1);
+    }
+
+    const char *hostname = request->id;
+    size_t length = strlen(hostname);
+    if (!length || hostname[0] == '-' || hostname[length - 1] == '-' ||
+        strspn(hostname, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-") != length)
+        return QUARTZ_INVALID;
+    quartz_result decision = corundum_policy_check(peer->uid, peer->pid,
+                                                    QUARTZ_LOCAL_POLICY_HOSTNAME, true);
+    if (decision != QUARTZ_OK)
+        return decision;
+    return sethostname(hostname, length) == 0 ? QUARTZ_OK : QUARTZ_UNAVAILABLE;
+}
+
 static void serve(int client, int supervisor)
 {
     unsigned char reply[QUARTZ_LOCAL_REPLY_SIZE] = {QUARTZ_LOCAL_VERSION, QUARTZ_INVALID, 0, 0};
@@ -57,9 +86,17 @@ static void serve(int client, int supervisor)
     struct ucred peer;
     socklen_t length = sizeof peer;
     reply[1] = QUARTZ_DENIED;
-    /* Milestone policy. Only the daemon's UID may operate the test service. */
     if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &peer, &length) < 0 ||
-        peer.uid != geteuid())
+        length != sizeof peer)
+        goto respond;
+    if (request.operation >= QUARTZ_LOCAL_POLICY_CHECK &&
+        request.operation <= QUARTZ_LOCAL_SET_HOSTNAME) {
+        reply[1] = policy_request(&peer, &request);
+        goto respond;
+    }
+
+    /* Only the daemon's UID may operate the prototype supervisor service. */
+    if (peer.uid != geteuid())
         goto respond;
 
     unsigned char operation;

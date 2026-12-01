@@ -17,4 +17,26 @@ documented service behavior. The first VM prototype bridges libquartz to
 garnet for one test service and checks peer UID. Session and seat providers
 and corundum-based authorization are planned.
 
+## Account and session requests
+
+Settings and Parental Controls obtain the calling account ID through
+libquartz for display and account selection. The current ID is a
+process credential. It carries no permission to read or modify another
+account.
+
+The remaining desktop integration needs base requests for session
+enumeration and change notifications, and privileged account and
+parental policy operations. For these operations quartz-core must derive
+the caller from the connection's kernel credentials and resolve their
+session on the base side. Corundum decides whether that caller may
+perform the named operation on the target account. The destination
+service checks that decision when it applies the operation.
+
+The prototype implements the policy query through
+`quartz_policy_check`. The two supported actions cover account and
+parental controls administration. quartz-core evaluates them with
+corundum using the peer UID. The session provider, desktop grants, and
+privileged writes through this interface are pending. The preview
+continues enforcing its existing account and parental policy.
+
 [quartz project index](https://github.com/quartz-os-org/quartz)
