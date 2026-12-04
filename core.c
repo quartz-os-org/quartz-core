@@ -1,9 +1,11 @@
 #define _GNU_SOURCE
 #include "control.h"
 #include "local.h"
+#include "log-store.h"
 #include "policy.h"
 #include "quartz.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -16,13 +18,18 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-static quartz_result dispatch(int supervisor, unsigned char operation, const char *id,
-                              unsigned char *reply)
+static quartz_result dispatch_scoped(int supervisor, unsigned char operation, const char *id,
+                                     const unsigned char *uid, const unsigned char *session,
+                                     unsigned char *reply, unsigned char *issued_session)
 {
     unsigned char request[GARNET_REQUEST_SIZE] = {GARNET_VERSION, operation};
     unsigned char response[GARNET_REPLY_SIZE];
     if (id)
         memcpy(request + GARNET_ID, id, strlen(id));
+    if (uid)
+        memcpy(request + GARNET_UID, uid, 4);
+    if (session)
+        memcpy(request + GARNET_SESSION, session, 4);
     struct pollfd event = {supervisor, POLLIN, 0};
     if (send(supervisor, request, sizeof request, MSG_NOSIGNAL | MSG_DONTWAIT) != sizeof request ||
         poll(&event, 1, 1000) != 1 ||
@@ -34,12 +41,20 @@ static quartz_result dispatch(int supervisor, unsigned char operation, const cha
     }
     reply[2] = response[2];
     reply[3] = response[3];
+    if (issued_session && response[1] == GARNET_OK)
+        memcpy(issued_session, response + GARNET_REPLY_SESSION, 4);
     switch (response[1]) {
     case GARNET_OK: return QUARTZ_OK;
     case GARNET_NOT_FOUND: return QUARTZ_NOT_FOUND;
     case GARNET_INVALID: return QUARTZ_INVALID;
     default: return QUARTZ_UNAVAILABLE;
     }
+}
+
+static quartz_result dispatch(int supervisor, unsigned char operation, const char *id,
+                              unsigned char *reply)
+{
+    return dispatch_scoped(supervisor, operation, id, NULL, NULL, reply, NULL);
 }
 
 static quartz_result policy_request(const struct ucred *peer,
@@ -70,16 +85,78 @@ static quartz_result policy_request(const struct ucred *peer,
     return sethostname(hostname, length) == 0 ? QUARTZ_OK : QUARTZ_UNAVAILABLE;
 }
 
-static void serve(int client, int supervisor)
+static void send_log_reply(int client, unsigned char *reply, int fd)
 {
-    unsigned char reply[QUARTZ_LOCAL_REPLY_SIZE] = {QUARTZ_LOCAL_VERSION, QUARTZ_INVALID, 0, 0};
+    struct iovec vector = {reply, QUARTZ_LOCAL_REPLY_SIZE};
+    union {
+        struct cmsghdr alignment;
+        unsigned char bytes[CMSG_SPACE(sizeof(int))];
+    } ancillary = {0};
+    struct msghdr message = {.msg_iov = &vector, .msg_iovlen = 1,
+                             .msg_control = ancillary.bytes,
+                             .msg_controllen = sizeof ancillary.bytes};
+    struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+    header->cmsg_level = SOL_SOCKET;
+    header->cmsg_type = SCM_RIGHTS;
+    header->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(header), &fd, sizeof fd);
+    (void)sendmsg(client, &message, MSG_NOSIGNAL | MSG_DONTWAIT);
+}
+
+static bool prepare_user_runtime(const unsigned char *wire_uid)
+{
+    uint32_t encoded;
+    memcpy(&encoded, wire_uid, sizeof encoded);
+    uint32_t uid = ntohl(encoded);
+    if (!uid || uid == UINT32_MAX)
+        return false;
+
+    if (mkdir("/run/user", 0755) < 0 && errno != EEXIST)
+        return false;
+    int parent = open("/run/user", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (parent < 0)
+        return false;
+    struct stat info;
+    bool success = false;
+    if (fstat(parent, &info) < 0 || info.st_uid != 0 || (info.st_mode & 0022))
+        goto done;
+
+    char name[16];
+    snprintf(name, sizeof name, "%u", uid);
+    bool created = mkdirat(parent, name, 0700) == 0;
+    if (!created && errno != EEXIST)
+        goto done;
+    int runtime = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (runtime >= 0) {
+        /* Do not repair an existing directory with the wrong owner or mode. */
+        success = (!created || (fchmod(runtime, 0700) == 0 && fchown(runtime, uid, 0) == 0)) &&
+                  fstat(runtime, &info) == 0 && info.st_uid == uid && (info.st_mode & 07777) == 0700;
+        close(runtime);
+    }
+    if (created && !success)
+        (void)unlinkat(parent, name, AT_REMOVEDIR);
+
+done:
+    close(parent);
+    return success;
+}
+
+static void serve(int client, int supervisor, const char *directory)
+{
+    unsigned char reply[QUARTZ_LOCAL_SESSION_REPLY_SIZE] = {QUARTZ_LOCAL_VERSION, QUARTZ_INVALID};
+    size_t reply_size = QUARTZ_LOCAL_REPLY_SIZE;
     struct pollfd event = {client, POLLIN, 0};
     if (poll(&event, 1, 250) != 1)
         return;
 
-    struct quartz_local_request request;
-    ssize_t size = recv(client, &request, sizeof request, MSG_TRUNC | MSG_DONTWAIT);
-    if (size != sizeof request || request.version != QUARTZ_LOCAL_VERSION ||
+    struct quartz_local_session_request message = {0};
+    ssize_t size = recv(client, &message, sizeof message, MSG_TRUNC | MSG_DONTWAIT);
+    struct quartz_local_request request = message.common;
+    bool registering = request.operation == QUARTZ_LOCAL_REGISTER_SESSION;
+    bool scoped = registering || request.operation == QUARTZ_LOCAL_START_SESSION_SERVICE ||
+                  request.operation == QUARTZ_LOCAL_END_SESSION;
+    if (size != (ssize_t)(scoped ? sizeof message : sizeof request) ||
+        request.version != QUARTZ_LOCAL_VERSION ||
         !memchr(request.id, '\0', sizeof request.id))
         goto respond;
 
@@ -89,9 +166,56 @@ static void serve(int client, int supervisor)
     if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &peer, &length) < 0 ||
         length != sizeof peer)
         goto respond;
+    if (request.operation == QUARTZ_LOCAL_OPEN_LOG) {
+        if (peer.uid != 0 || geteuid() != 0)
+            goto respond;
+        int previous = strcmp(request.id, "previous") == 0;
+        if (!previous && strcmp(request.id, "current") != 0) {
+            reply[1] = QUARTZ_INVALID;
+            goto respond;
+        }
+        int fd = quartz_log_reader(directory, previous);
+        if (fd < 0) {
+            reply[1] = errno == ENOENT ? QUARTZ_NOT_FOUND : QUARTZ_UNAVAILABLE;
+            goto respond;
+        }
+        reply[1] = QUARTZ_OK;
+        send_log_reply(client, reply, fd);
+        close(fd);
+        return;
+    }
     if (request.operation >= QUARTZ_LOCAL_POLICY_CHECK &&
         request.operation <= QUARTZ_LOCAL_SET_HOSTNAME) {
         reply[1] = policy_request(&peer, &request);
+        goto respond;
+    }
+    if (scoped) {
+        if (peer.uid != 0 || geteuid() != 0)
+            goto respond;
+        const unsigned char zero[4] = {0};
+        if (!memcmp(message.uid, zero, sizeof zero) ||
+            (registering != (memcmp(message.session, zero, sizeof zero) == 0))) {
+            reply[1] = QUARTZ_INVALID;
+            goto respond;
+        }
+        if (registering) {
+            if (!prepare_user_runtime(message.uid)) {
+                reply[1] = QUARTZ_UNAVAILABLE;
+                goto respond;
+            }
+            reply[1] = dispatch_scoped(supervisor, GARNET_REGISTER_SESSION, NULL, message.uid,
+                                       message.session, reply, reply + QUARTZ_LOCAL_REPLY_SIZE);
+            if (reply[1] == QUARTZ_OK)
+                reply_size = sizeof reply;
+            goto respond;
+        }
+        reply[1] = dispatch_scoped(supervisor, GARNET_CHECK_SESSION, NULL, message.uid,
+                                   message.session, reply, NULL);
+        if (reply[1] != QUARTZ_OK)
+            goto respond;
+        bool ending = request.operation == QUARTZ_LOCAL_END_SESSION;
+        reply[1] = dispatch_scoped(supervisor, ending ? GARNET_END_SESSION : GARNET_START,
+                                   ending ? NULL : request.id, message.uid, message.session, reply, NULL);
         goto respond;
     }
 
@@ -112,11 +236,73 @@ static void serve(int client, int supervisor)
     reply[1] = (unsigned char)dispatch(supervisor, operation, request.id, reply);
 
 respond:
-    (void)send(client, reply, sizeof reply, MSG_NOSIGNAL | MSG_DONTWAIT);
+    (void)send(client, reply, reply_size, MSG_NOSIGNAL | MSG_DONTWAIT);
 }
 
-int main(void)
+static int inherited_log_socket(void)
 {
+    const char *text = getenv("GARNET_LOG_FD");
+    if (!text)
+        return -1;
+    char *end;
+    errno = 0;
+    long value = strtol(text, &end, 10);
+    if (end == text || *end || errno || value < 3 || value > INT_MAX ||
+        fcntl((int)value, F_SETFD, FD_CLOEXEC) < 0)
+        return -1;
+    return (int)value;
+}
+
+static void forward_log(int *channel, int *store)
+{
+    char line[512];
+    ssize_t length = recv(*channel, line, sizeof line, MSG_DONTWAIT);
+    if (length > 0) {
+        (void)fwrite(line, 1, (size_t)length, stderr);
+        if (*store >= 0 && quartz_log_append(*store, line, (size_t)length) < 0) {
+            perror("quartz-core: stopped storing logs for this boot");
+            close(*store);
+            *store = -1;
+        }
+    } else if (length == 0 || (errno != EAGAIN && errno != EINTR)) {
+        close(*channel);
+        *channel = -1;
+    }
+}
+
+static int start_log_store(const char *directory)
+{
+    char boot_id[40];
+    FILE *file = fopen("/proc/sys/kernel/random/boot_id", "r");
+    if (!file)
+        return -1;
+    bool valid = fgets(boot_id, sizeof boot_id, file) != NULL &&
+                 strlen(boot_id) == 37 && boot_id[36] == '\n';
+    fclose(file);
+    if (!valid) {
+        errno = EINVAL;
+        return -1;
+    }
+    boot_id[36] = '\0';
+    return quartz_log_open(directory, boot_id);
+}
+
+int main(int argc, char **argv)
+{
+    const char *directory = getenv("QUARTZ_LOG_DIRECTORY");
+    if (!directory)
+        directory = "/run/quartz/logs";
+    if (argc > 1) {
+        if (strcmp(argv[1], "--logs") || argc > 3 ||
+            (argc == 3 && strcmp(argv[2], "--previous"))) {
+            fputs("Usage: quartz-core [--logs [--previous]]\n", stderr);
+            return 2;
+        }
+        if (quartz_log_read(directory, argc == 3) == 0)
+            return 0;
+        perror("quartz-core: read boot log");
+        return 1;
+    }
     const char *descriptor = getenv("GARNET_CONTROL_FD");
     char *end;
     errno = 0;
@@ -166,7 +352,22 @@ int main(void)
         return 1;
     }
 
+    int logs = inherited_log_socket();
+    int store = logs >= 0 ? start_log_store(directory) : -1;
+    if (logs >= 0 && store < 0)
+        perror("quartz-core: open boot log");
     for (;;) {
+        struct pollfd events[] = {{listener, POLLIN, 0}, {logs, POLLIN, 0}};
+        if (poll(events, 2, -1) < 0) {
+            if (errno == EINTR)
+                continue;
+            perror("quartz-core: poll");
+            return 1;
+        }
+        if (events[1].revents)
+            forward_log(&logs, &store);
+        if (!events[0].revents)
+            continue;
         int client = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
         if (client < 0) {
             if (errno == EINTR)
@@ -174,7 +375,7 @@ int main(void)
             perror("quartz-core: accept");
             return 1;
         }
-        serve(client, supervisor);
+        serve(client, supervisor, directory);
         close(client);
     }
 }

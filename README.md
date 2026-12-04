@@ -17,6 +17,25 @@ documented service behavior. The first VM prototype bridges libquartz to
 garnet for one test service and checks peer UID. Session and seat providers
 and corundum-based authorization are planned.
 
+## Service logs
+
+Quartz-core receives service logs over a private socket inherited from
+garnet and mirrors them to the serial console in the test image. The
+root-owned log store defaults to `/run/quartz/logs`. Set
+`QUARTZ_LOG_DIRECTORY` to a directory on a mounted persistent volume
+to retain the current and previous boots. Core uses the kernel boot ID
+to distinguish a reboot from a restart of the log reader. Each boot can
+store up to 1 MiB. Core reports when it stops storing records and keeps
+reading the serial stream.
+
+Administrators can use `quartz-logs` or `quartz-logs --previous` while core
+is running. From the Scheme shell, use `(run "quartz-logs" "--previous")`.
+The CLI uses `quartz_log_open_boot` from libquartz. Core checks the caller's
+kernel UID and returns a read-only descriptor only to root. In recovery,
+`quartz-core --logs [--previous]` reads the private store directly using
+the same configured log directory. The GNOME Logs adapter still needs a
+desktop authorization path for users who are signed in without root.
+
 ## Account and session requests
 
 Settings and Parental Controls obtain the calling account ID through
