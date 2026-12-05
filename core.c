@@ -13,6 +13,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -20,7 +22,7 @@
 
 static quartz_result dispatch_scoped(int supervisor, unsigned char operation, const char *id,
                                      const unsigned char *uid, const unsigned char *session,
-                                     unsigned char *reply, unsigned char *issued_session)
+                                     unsigned char *reply)
 {
     unsigned char request[GARNET_REQUEST_SIZE] = {GARNET_VERSION, operation};
     unsigned char response[GARNET_REPLY_SIZE];
@@ -29,7 +31,7 @@ static quartz_result dispatch_scoped(int supervisor, unsigned char operation, co
     if (uid)
         memcpy(request + GARNET_UID, uid, 4);
     if (session)
-        memcpy(request + GARNET_SESSION, session, 4);
+        memcpy(request + GARNET_SCOPE, session, 4);
     struct pollfd event = {supervisor, POLLIN, 0};
     if (send(supervisor, request, sizeof request, MSG_NOSIGNAL | MSG_DONTWAIT) != sizeof request ||
         poll(&event, 1, 1000) != 1 ||
@@ -41,8 +43,6 @@ static quartz_result dispatch_scoped(int supervisor, unsigned char operation, co
     }
     reply[2] = response[2];
     reply[3] = response[3];
-    if (issued_session && response[1] == GARNET_OK)
-        memcpy(issued_session, response + GARNET_REPLY_SESSION, 4);
     switch (response[1]) {
     case GARNET_OK: return QUARTZ_OK;
     case GARNET_NOT_FOUND: return QUARTZ_NOT_FOUND;
@@ -54,7 +54,7 @@ static quartz_result dispatch_scoped(int supervisor, unsigned char operation, co
 static quartz_result dispatch(int supervisor, unsigned char operation, const char *id,
                               unsigned char *reply)
 {
-    return dispatch_scoped(supervisor, operation, id, NULL, NULL, reply, NULL);
+    return dispatch_scoped(supervisor, operation, id, NULL, NULL, reply);
 }
 
 static quartz_result policy_request(const struct ucred *peer,
@@ -103,14 +103,67 @@ static void send_log_reply(int client, unsigned char *reply, int fd)
     (void)sendmsg(client, &message, MSG_NOSIGNAL | MSG_DONTWAIT);
 }
 
-static bool prepare_user_runtime(const unsigned char *wire_uid)
-{
-    uint32_t encoded;
-    memcpy(&encoded, wire_uid, sizeof encoded);
-    uint32_t uid = ntohl(encoded);
-    if (!uid || uid == UINT32_MAX)
-        return false;
+enum { SESSION_LIMIT = 64 };
 
+struct session_entry {
+    uint32_t uid;
+    uint32_t id;
+};
+
+struct session_registry {
+    uint32_t last_id;
+    struct session_entry entries[SESSION_LIMIT];
+};
+
+static uint32_t decode_u32(const unsigned char *wire)
+{
+    uint32_t value;
+    memcpy(&value, wire, sizeof value);
+    return ntohl(value);
+}
+
+static struct session_entry *find_session(struct session_registry *registry,
+                                          uint32_t uid, uint32_t id)
+{
+    for (size_t i = 0; i < SESSION_LIMIT; ++i) {
+        struct session_entry *entry = &registry->entries[i];
+        if (entry->id == id && (!id || entry->uid == uid))
+            return entry;
+    }
+    return NULL;
+}
+
+/* Keep registration across a core restart, but clear it on reboot with /run.
+ * The locked backing file belongs to core and is never opened by garnet. */
+static struct session_registry *open_session_registry(const char *socket_path)
+{
+    char path[sizeof(((struct sockaddr_un *)0)->sun_path) + 16];
+    snprintf(path, sizeof path, "%s.sessions", socket_path);
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+    if (fd < 0)
+        return NULL;
+
+    struct stat status;
+    if (fstat(fd, &status) < 0 || !S_ISREG(status.st_mode) || status.st_uid != 0 ||
+        (status.st_mode & 0777) != 0600 || flock(fd, LOCK_EX | LOCK_NB) < 0 ||
+        (status.st_size != sizeof(struct session_registry) &&
+         (status.st_size != 0 || ftruncate(fd, sizeof(struct session_registry)) < 0))) {
+        close(fd);
+        return NULL;
+    }
+
+    void *state = mmap(NULL, sizeof(struct session_registry), PROT_READ | PROT_WRITE,
+                       MAP_SHARED, fd, 0);
+    if (state == MAP_FAILED) {
+        close(fd);
+        return NULL;
+    }
+    /* Keep the descriptor open to hold the single-writer lock. */
+    return state;
+}
+
+static bool prepare_user_runtime(uint32_t uid)
+{
     if (mkdir("/run/user", 0755) < 0 && errno != EEXIST)
         return false;
     int parent = open("/run/user", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -141,7 +194,8 @@ done:
     return success;
 }
 
-static void serve(int client, int supervisor, const char *directory)
+static void serve(int client, int supervisor, const char *directory,
+                  struct session_registry *registry)
 {
     unsigned char reply[QUARTZ_LOCAL_SESSION_REPLY_SIZE] = {QUARTZ_LOCAL_VERSION, QUARTZ_INVALID};
     size_t reply_size = QUARTZ_LOCAL_REPLY_SIZE;
@@ -192,30 +246,37 @@ static void serve(int client, int supervisor, const char *directory)
     if (scoped) {
         if (peer.uid != 0 || geteuid() != 0)
             goto respond;
-        const unsigned char zero[4] = {0};
-        if (!memcmp(message.uid, zero, sizeof zero) ||
-            (registering != (memcmp(message.session, zero, sizeof zero) == 0))) {
+        uint32_t uid = decode_u32(message.uid);
+        uint32_t session = decode_u32(message.session);
+        if (!uid || uid == UINT32_MAX || session == UINT32_MAX ||
+            (registering != (session == 0))) {
             reply[1] = QUARTZ_INVALID;
             goto respond;
         }
+        struct session_entry *entry = find_session(registry, uid, session);
         if (registering) {
-            if (!prepare_user_runtime(message.uid)) {
+            if (!entry || registry->last_id == UINT32_MAX - 1 || !prepare_user_runtime(uid)) {
                 reply[1] = QUARTZ_UNAVAILABLE;
                 goto respond;
             }
-            reply[1] = dispatch_scoped(supervisor, GARNET_REGISTER_SESSION, NULL, message.uid,
-                                       message.session, reply, reply + QUARTZ_LOCAL_REPLY_SIZE);
-            if (reply[1] == QUARTZ_OK)
-                reply_size = sizeof reply;
+            uint32_t id = ++registry->last_id;
+            entry->uid = uid;
+            entry->id = id;
+            uint32_t wire_id = htonl(id);
+            memcpy(reply + QUARTZ_LOCAL_REPLY_SIZE, &wire_id, sizeof wire_id);
+            reply[1] = QUARTZ_OK;
+            reply_size = sizeof reply;
             goto respond;
         }
-        reply[1] = dispatch_scoped(supervisor, GARNET_CHECK_SESSION, NULL, message.uid,
-                                   message.session, reply, NULL);
-        if (reply[1] != QUARTZ_OK)
+        if (!entry) {
+            reply[1] = QUARTZ_NOT_FOUND;
             goto respond;
+        }
         bool ending = request.operation == QUARTZ_LOCAL_END_SESSION;
-        reply[1] = dispatch_scoped(supervisor, ending ? GARNET_END_SESSION : GARNET_START,
-                                   ending ? NULL : request.id, message.uid, message.session, reply, NULL);
+        reply[1] = dispatch_scoped(supervisor, ending ? GARNET_STOP_SCOPE : GARNET_START,
+                                   ending ? NULL : request.id, message.uid, message.session, reply);
+        if (ending && reply[1] == QUARTZ_OK)
+            entry->id = 0;
         goto respond;
     }
 
@@ -334,6 +395,15 @@ int main(int argc, char **argv)
         return 1;
     strcpy(address.sun_path, path);
 
+    struct session_registry *registry = NULL;
+    if (geteuid() == 0) {
+        registry = open_session_registry(path);
+        if (!registry) {
+            fputs("quartz-core: cannot open session registry\n", stderr);
+            return 1;
+        }
+    }
+
     /* The socket directory is owned by the daemon's UID. */
     struct stat entry;
     if (lstat(path, &entry) == 0) {
@@ -375,7 +445,7 @@ int main(int argc, char **argv)
             perror("quartz-core: accept");
             return 1;
         }
-        serve(client, supervisor, directory);
+        serve(client, supervisor, directory, registry);
         close(client);
     }
 }

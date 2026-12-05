@@ -7,7 +7,10 @@ lookup, device discovery, and networking to existing providers.
 
 [garnet](https://github.com/quartz-os-org/garnet) is the other program in
 the init design. It boots the system and supervises system and per-user
-processes. quartz-core starts and stops session services through garnet's
+processes. quartz-core owns the boot-scoped registry for authenticated login sessions,
+including allocation, UID binding, and runtime directories. Its private
+state under /run survives a core restart. It starts and stops supervised
+process scopes through garnet's
 private interface. [corundum](https://github.com/quartz-os-org/quartz-security)
 owns permission decisions.
 
