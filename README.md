@@ -62,3 +62,7 @@ privileged writes through this interface are pending. The preview
 continues enforcing its existing account and parental policy.
 
 [quartz project index](https://github.com/quartz-os-org/quartz)
+
+## License
+
+Original quartz code and documentation in this repository are available under the [MIT License](LICENSE). Third-party material and upstream-derived patches remain subject to their applicable licenses and notices.
