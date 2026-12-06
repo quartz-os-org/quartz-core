@@ -43,6 +43,8 @@ static quartz_result dispatch_scoped(int supervisor, unsigned char operation, co
     }
     reply[2] = response[2];
     reply[3] = response[3];
+    if (operation == GARNET_PROCESS_SCOPE && response[1] == GARNET_OK)
+        memcpy(reply + QUARTZ_LOCAL_REPLY_SIZE, response + GARNET_REPLY_SCOPE, 4);
     switch (response[1]) {
     case GARNET_OK: return QUARTZ_OK;
     case GARNET_NOT_FOUND: return QUARTZ_NOT_FOUND;
@@ -194,6 +196,51 @@ done:
     return success;
 }
 
+/* The single-seat profile restarts seatd for each new owner. Changing socket
+ * permissions alone would leave any previously connected clients attached. */
+static quartz_result prepare_graphical_seat(int supervisor, const unsigned char *wire_uid,
+                                            const unsigned char *wire_scope,
+                                            unsigned char *reply)
+{
+    const char *path = "/run/quartz/seat-owner";
+    uint32_t uid = decode_u32(wire_uid), scope = decode_u32(wire_scope);
+    unsigned former_uid, former_scope;
+    FILE *owner = fopen(path, "re");
+
+    if (owner) {
+        bool valid = fscanf(owner, "%u %u", &former_uid, &former_scope) == 2;
+        fclose(owner);
+        if (!valid)
+            return QUARTZ_UNAVAILABLE;
+        if (former_uid == uid && former_scope == scope)
+            return QUARTZ_OK;
+
+        uint32_t prior_uid = htonl(former_uid), prior_scope = htonl(former_scope);
+        if (dispatch_scoped(supervisor, GARNET_SCOPE_STATUS, NULL,
+                            (const unsigned char *)&prior_uid,
+                            (const unsigned char *)&prior_scope, reply) != QUARTZ_OK ||
+            reply[2] != GARNET_STOPPED)
+            return QUARTZ_UNAVAILABLE;
+
+        if (dispatch(supervisor, GARNET_STOP, "seat-broker", reply) != QUARTZ_OK ||
+            reply[2] != GARNET_STOPPED)
+            return QUARTZ_UNAVAILABLE;
+    } else if (errno != ENOENT) {
+        return QUARTZ_UNAVAILABLE;
+    }
+
+    char temporary[] = "/run/quartz/seat-owner.XXXXXX";
+    int fd = mkostemp(temporary, O_CLOEXEC);
+    if (fd < 0)
+        return QUARTZ_UNAVAILABLE;
+    bool written = dprintf(fd, "%u %u\n", uid, scope) > 0;
+    bool closed = close(fd) == 0;
+    if (written && closed && rename(temporary, path) == 0)
+        return QUARTZ_OK;
+    (void)unlink(temporary);
+    return QUARTZ_UNAVAILABLE;
+}
+
 static void serve(int client, int supervisor, const char *directory,
                   struct session_registry *registry)
 {
@@ -207,7 +254,9 @@ static void serve(int client, int supervisor, const char *directory,
     ssize_t size = recv(client, &message, sizeof message, MSG_TRUNC | MSG_DONTWAIT);
     struct quartz_local_request request = message.common;
     bool registering = request.operation == QUARTZ_LOCAL_REGISTER_SESSION;
-    bool scoped = registering || request.operation == QUARTZ_LOCAL_START_SESSION_SERVICE ||
+    bool identifying = request.operation == QUARTZ_LOCAL_PROCESS_SESSION;
+    bool draining = request.operation == QUARTZ_LOCAL_SESSION_DRAINED;
+    bool scoped = registering || identifying || draining || request.operation == QUARTZ_LOCAL_START_SESSION_SERVICE ||
                   request.operation == QUARTZ_LOCAL_END_SESSION;
     if (size != (ssize_t)(scoped ? sizeof message : sizeof request) ||
         request.version != QUARTZ_LOCAL_VERSION ||
@@ -253,7 +302,27 @@ static void serve(int client, int supervisor, const char *directory,
             reply[1] = QUARTZ_INVALID;
             goto respond;
         }
+        if (identifying) {
+            reply[1] = dispatch_scoped(supervisor, GARNET_PROCESS_SCOPE, NULL,
+                                       message.uid, message.session, reply);
+            if (reply[1] == QUARTZ_OK) {
+                uint32_t scope = decode_u32(reply + QUARTZ_LOCAL_REPLY_SIZE);
+                if (scope && find_session(registry, uid, scope))
+                    reply_size = sizeof reply;
+                else
+                    reply[1] = QUARTZ_NOT_FOUND;
+            }
+            goto respond;
+        }
         struct session_entry *entry = find_session(registry, uid, session);
+        if (draining) {
+            if (entry || session > registry->last_id)
+                reply[1] = QUARTZ_INVALID;
+            else
+                reply[1] = dispatch_scoped(supervisor, GARNET_SCOPE_STATUS, NULL,
+                                           message.uid, message.session, reply);
+            goto respond;
+        }
         if (registering) {
             if (!entry || registry->last_id == UINT32_MAX - 1 || !prepare_user_runtime(uid)) {
                 reply[1] = QUARTZ_UNAVAILABLE;
@@ -273,6 +342,12 @@ static void serve(int client, int supervisor, const char *directory,
             goto respond;
         }
         bool ending = request.operation == QUARTZ_LOCAL_END_SESSION;
+        if (!ending && (!strcmp(request.id, "gnome-greeter-shell") ||
+                        !strcmp(request.id, "gnome-desktop-shell"))) {
+            reply[1] = prepare_graphical_seat(supervisor, message.uid, message.session, reply);
+            if (reply[1] != QUARTZ_OK)
+                goto respond;
+        }
         reply[1] = dispatch_scoped(supervisor, ending ? GARNET_STOP_SCOPE : GARNET_START,
                                    ending ? NULL : request.id, message.uid, message.session, reply);
         if (ending && reply[1] == QUARTZ_OK)
