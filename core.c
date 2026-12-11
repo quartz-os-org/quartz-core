@@ -6,6 +6,7 @@
 #include "quartz.h"
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -196,9 +197,60 @@ done:
     return success;
 }
 
+/* The graphical scope has drained before this runs. Use a directory
+ * descriptor so paths under a user-controlled runtime cannot redirect us. */
+static bool clear_wayland_endpoints(struct session_registry *registry, uint32_t uid)
+{
+    for (size_t i = 0; i < SESSION_LIMIT; ++i)
+        if (registry->entries[i].id && registry->entries[i].uid == uid)
+            return true;
+
+    char path[32];
+    snprintf(path, sizeof path, "/run/user/%u", uid);
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return errno == ENOENT;
+
+    struct stat info;
+    DIR *directory = fdopendir(fd);
+    if (!directory) {
+        close(fd);
+        return false;
+    }
+    bool success = fstat(fd, &info) == 0 && info.st_uid == uid &&
+                   (info.st_mode & 07777) == 0700;
+    while (success) {
+        errno = 0;
+        struct dirent *entry = readdir(directory);
+        if (!entry) {
+            success = errno == 0;
+            break;
+        }
+        if (strncmp(entry->d_name, "wayland-", 8) != 0)
+            continue;
+        const char *number = entry->d_name + 8;
+        size_t digits = strspn(number, "0123456789");
+        if (!digits)
+            continue;
+        const char *suffix = number + digits;
+        bool lock = strcmp(suffix, ".lock") == 0;
+        if (*suffix && !lock)
+            continue;
+        if (fstatat(fd, entry->d_name, &info, AT_SYMLINK_NOFOLLOW) < 0) {
+            success = errno == ENOENT;
+            continue;
+        }
+        if (info.st_uid == uid && (lock ? S_ISREG(info.st_mode) : S_ISSOCK(info.st_mode)))
+            success = unlinkat(fd, entry->d_name, 0) == 0 || errno == ENOENT;
+    }
+    closedir(directory);
+    return success;
+}
+
 /* The single-seat profile restarts seatd for each new owner. Changing socket
  * permissions alone would leave any previously connected clients attached. */
-static quartz_result prepare_graphical_seat(int supervisor, const unsigned char *wire_uid,
+static quartz_result prepare_graphical_seat(int supervisor, struct session_registry *registry,
+                                            const unsigned char *wire_uid,
                                             const unsigned char *wire_scope,
                                             unsigned char *reply)
 {
@@ -223,7 +275,7 @@ static quartz_result prepare_graphical_seat(int supervisor, const unsigned char 
             return QUARTZ_UNAVAILABLE;
 
         if (dispatch(supervisor, GARNET_STOP, "seat-broker", reply) != QUARTZ_OK ||
-            reply[2] != GARNET_STOPPED)
+            reply[2] != GARNET_STOPPED || !clear_wayland_endpoints(registry, former_uid))
             return QUARTZ_UNAVAILABLE;
     } else if (errno != ENOENT) {
         return QUARTZ_UNAVAILABLE;
@@ -344,7 +396,7 @@ static void serve(int client, int supervisor, const char *directory,
         bool ending = request.operation == QUARTZ_LOCAL_END_SESSION;
         if (!ending && (!strcmp(request.id, "gnome-greeter-shell") ||
                         !strcmp(request.id, "gnome-desktop-shell"))) {
-            reply[1] = prepare_graphical_seat(supervisor, message.uid, message.session, reply);
+            reply[1] = prepare_graphical_seat(supervisor, registry, message.uid, message.session, reply);
             if (reply[1] != QUARTZ_OK)
                 goto respond;
         }
